@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import tkinter as tk
 from tkinter import ttk
 
@@ -136,16 +137,64 @@ def claim_single_instance() -> bool:
 
 
 # ---------------------------------------------------------------- tray icon
-def make_icon_image(enabled: bool):
+def make_icon_image(enabled: bool, size: int = 64):
+    """Round orange badge with a white mic. Round (with transparent corners) so it doesn't merge
+    with square tray icons next to it, e.g. the battery logger's."""
     from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    s = 4  # draw 4x larger, then shrink: smooth edges
+    img = Image.new("RGBA", (64 * s, 64 * s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((2, 2, 62, 62), radius=14, fill=ACCENT if enabled else GREY)
-    d.rounded_rectangle((24, 10, 40, 38), radius=8, fill="white")          # mic capsule
-    d.arc((16, 20, 48, 46), start=0, end=180, fill="white", width=4)      # holder
-    d.line((32, 46, 32, 53), fill="white", width=4)                        # stem
-    d.line((23, 54, 41, 54), fill="white", width=4)                        # base
-    return img
+    box = lambda *xy: tuple(v * s for v in xy)
+    d.ellipse(box(4, 4, 60, 60), fill=ACCENT if enabled else GREY)
+    d.rounded_rectangle(box(25, 13, 39, 36), radius=7 * s, fill="white")         # mic capsule
+    d.arc(box(18, 21, 46, 44), start=0, end=180, fill="white", width=4 * s)      # holder
+    d.line(box(32, 44, 32, 50), fill="white", width=4 * s)                       # stem
+    d.line(box(24, 51, 40, 51), fill="white", width=4 * s)                       # base
+    return img.resize((size, size), Image.LANCZOS)
+
+
+# Tray identity. Every Python tray app runs as pythonw.exe, and pystray 0.19 always registers
+# icon id 0 (it sends the id as `hID`, a field NOTIFYICONDATAW doesn't have). Windows then
+# treats all of them as ONE icon: moving one into the hidden (^) area moves the others too.
+# A GUID gives this icon its own identity, so Windows remembers its place separately.
+TRAY_ICON_ID = 0x4D42  # "MB"
+TRAY_GUID = uuid.UUID("7c1e4a52-3d8f-4b6e-9a07-2f5d8c41b9e3")
+
+
+def tray_icon_class(pystray):
+    try:
+        from pystray._util import win32
+    except ImportError:
+        return pystray.Icon
+    NID = win32.NOTIFYICONDATAW
+
+    def guid_struct():
+        return NID.GUID.from_buffer_copy(TRAY_GUID.bytes_le)
+
+    class Icon(pystray.Icon):
+        _use_guid = True
+
+        def _send(self, code, flags, use_guid, **kwargs):
+            data = NID(cbSize=ctypes.sizeof(NID), hWnd=self._hwnd, uID=TRAY_ICON_ID,
+                       uFlags=flags | (win32.NIF_GUID if use_guid else 0), **kwargs)
+            if use_guid:
+                data.guidItem = guid_struct()
+            return win32.Shell_NotifyIcon(code, data)
+
+        def _message(self, code, flags, **kwargs):
+            if code == win32.NIM_ADD and self._use_guid:
+                # an icon left behind by a crashed run keeps our GUID busy: remove it first
+                stale = NID(cbSize=ctypes.sizeof(NID), uFlags=win32.NIF_GUID)
+                stale.guidItem = guid_struct()
+                win32.Shell_NotifyIcon(win32.NIM_DELETE, stale)
+                if self._send(code, flags, True, **kwargs):
+                    return
+                # Windows ties a GUID to the program's path; if Python moved, it refuses it.
+                # Fall back to a plain icon so the tray icon never goes missing.
+                self._use_guid = False
+            self._send(code, flags, self._use_guid, **kwargs)
+
+    return Icon
 
 
 class Tray:
@@ -160,7 +209,7 @@ class Tray:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit Mic Booster", post("quit")),
         )
-        self.icon = pystray.Icon("mic_booster", make_icon_image(True), APP_NAME, menu)
+        self.icon = tray_icon_class(pystray)("mic_booster", make_icon_image(True), APP_NAME, menu)
         self.icon.run_detached()
 
     def update(self, enabled: bool, tooltip: str) -> None:

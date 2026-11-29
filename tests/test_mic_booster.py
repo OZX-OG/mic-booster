@@ -105,5 +105,46 @@ class AppSettingsTests(unittest.TestCase):
                 self.assertFalse(app.autostart_enabled())
 
 
+class TrayIdentityTests(unittest.TestCase):
+    """Other pystray apps all register as pythonw.exe icon 0; ours needs its own identity,
+    or Windows moves them together between the taskbar and the hidden (^) area."""
+
+    def make_icon(self, results):
+        import pystray
+        from pystray._util import win32
+        import mic_booster_app as app
+        sent = []
+
+        def fake(code, data):
+            guid = bytes(data.guidItem) if data.uFlags & win32.NIF_GUID else None
+            sent.append((code, data.uID, data.uFlags, guid))
+            return results.pop(0) if results else True
+
+        icon = object.__new__(app.tray_icon_class(pystray))
+        icon._hwnd, icon._running, icon._icon_handle = None, False, None  # skipped __init__
+        return icon, sent, fake, win32, app
+
+    def test_registers_with_its_own_guid(self):
+        icon, sent, fake, win32, app = self.make_icon([True, True])
+        with mock.patch.object(win32, "Shell_NotifyIcon", side_effect=fake):
+            icon._message(win32.NIM_ADD, win32.NIF_TIP, szTip="Mic Booster")
+            icon._message(win32.NIM_MODIFY, win32.NIF_TIP, szTip="changed")
+        codes = [s[0] for s in sent]
+        self.assertEqual(codes, [win32.NIM_DELETE, win32.NIM_ADD, win32.NIM_MODIFY])  # stale icon removed first
+        for _, uid, flags, guid in sent[1:]:
+            self.assertEqual(uid, app.TRAY_ICON_ID)
+            self.assertTrue(flags & win32.NIF_GUID)
+            self.assertEqual(guid, app.TRAY_GUID.bytes_le)
+
+    def test_falls_back_without_guid_if_windows_refuses_it(self):
+        icon, sent, fake, win32, app = self.make_icon([True, False])  # delete ok, add-with-GUID fails
+        with mock.patch.object(win32, "Shell_NotifyIcon", side_effect=fake):
+            icon._message(win32.NIM_ADD, win32.NIF_TIP, szTip="Mic Booster")
+            icon._message(win32.NIM_MODIFY, win32.NIF_TIP, szTip="changed")
+        self.assertEqual([s[0] for s in sent], [win32.NIM_DELETE, win32.NIM_ADD, win32.NIM_ADD, win32.NIM_MODIFY])
+        self.assertIsNone(sent[2][3])  # retried as a plain icon
+        self.assertIsNone(sent[3][3])  # and stays plain afterwards
+
+
 if __name__ == "__main__":
     unittest.main()
